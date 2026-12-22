@@ -55,8 +55,8 @@ Reads `AIW_STATE` first, or `<安装目录>/state` if unset. The installation di
 
 | File | Fields used |
 | --- | --- |
-| `inflight/<pid>.json` | The matching `.lock` determines liveness, falling back to `pid` if the lock file is missing or probing fails; `host`, `session` for filtering; `seat`, `actual` for the seat and actual executor; `model`, `workdir`; `timeout`, `started` for timing; `panel` for panel grouping |
-| `seat-ledger.jsonl` | `ts`, `host`, `session`, `seat`, `actual`, `kind`, `rc`, `secs`, `err_tail`, `substituted` for history, success/failure, today's totals, and substitution counts |
+| `inflight/<pid>.json` | The matching `.lock` determines liveness, falling back to `pid` if the lock file is missing or probing fails; `host`, `session` for filtering; `seat`, `actual` for the seat and actual executor; `role`, `ro`, `model`, `workdir`; `timeout`, `started` for timing; `panel` for panel grouping |
+| `seat-ledger.jsonl` | `ts`, `host`, `session`, `seat`, `actual`, `role`, `ro`, `model`, `kind`, `rc`, `secs`, `err_tail`, `substituted` for history, success/failure, today's totals, and substitution counts |
 | `breaker.json` | Per-seat `until`, `reason` for displaying active circuit breakers |
 | `daily-count.json` | `date`, `counts`; `seat`, `ts` in `reserved` for today's usage and reservations made within the last two hours |
 
@@ -69,6 +69,12 @@ All these fields are written by aiw. The board tolerates missing fields and reta
 - `会诊[...]` (panel [...]): in-flight tasks in the same panel, with elapsed time / timeout for each provider; substitutions appear as `座位→实际` (seat → actual executor).
 - `刚完成 … ✓/✗` (just completed … ✓/✗): success/failure for the latest 4 tasks completed within 10 minutes. The time in parentheses is based on the most recent task.
 - `今日 N 单 ✗N` (N attempts today, N failures): today's attempts and failures; the failure count is omitted when zero.
+
+The status line and board show the role and model for numbered seats. The board checks the row’s `role` first, then a role name in `seat`. If neither gives a role, `ro: false` means 改代码 (`write`). For `ro: true`, the board looks up `actual` in the `review` (评审) and `draft` (调研) lists across all sections of `roles` in the seat table. It shows a role only if exactly one of the two matches. If `ro` is missing, the board leaves the role blank at this step. A substitution shows the original and actual models joined by `→`. Panel members and recent completions are separated by ` · `, as in `刚完成 评审 model-a ✓ · 改代码 model-b ✓（3 分钟前）`.
+
+Set `AIW_CONFIG` to the path of the JSON seat table. Only the actual executor can use the row’s `model` first. Otherwise the board looks up the seat in `seats`, trying its `model`, then the part of `label` before the first ` · `. Empty and `default` models are skipped. If no name is available, the board shows `agent-` and the first eight hex digits. Each process reads the table at most once, only when needed. An unset path, missing file or invalid JSON is treated as an empty table. A missing `roles` section counts as empty.
+
+Daily counts group by the original `seat`, even when seats share a model. The board prefixes the model with the Chinese role name only if the seat ID matches exactly one of `write`, `review` and `draft` across all sections of `roles`.
 
 The session is taken first from `session_id` in stdin JSON, then from `CLAUDE_CODE_SESSION_ID`. Both `aiw-statusline` and `aiw-board statusline` fall back to all local tasks when no session ID is available. The wrapper's cache filenames are still derived from the session ID, retaining only `[A-Za-z0-9_-]`; a missing ID or an empty result after sanitization uses `default`. The summary reads only the last 200 ledger rows, so today's counts and the just-completed list are limited to those rows. Use the full board for complete statistics.
 

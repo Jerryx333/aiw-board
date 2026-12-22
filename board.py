@@ -21,6 +21,7 @@ import sys
 import time
 import unicodedata
 from collections import Counter
+from functools import cache
 from pathlib import Path
 
 def state_directory():
@@ -183,9 +184,59 @@ def elapsed(row):
     return duration(time.time() - timestamp(row['started']).timestamp())
 
 
-def seat_name(row):
+SEAT_ID = re.compile(r'agent-[0-9a-fA-F]{32}')
+ROLES = {'write': '改代码', 'review': '评审', 'draft': '调研'}
+
+
+@cache
+def seat_table():
+    path = os.environ.get('AIW_CONFIG')
+    if not path:
+        return {}
+    try:
+        config = read_json(Path(path), {})
+    except (OSError, ValueError):
+        return {}
+    return config if isinstance(config, dict) else {}
+
+
+def unique_role(seat, candidates):
+    if not SEAT_ID.fullmatch(seat):
+        return None
+    sections = seat_table().get('roles', {}).values()
+    matches = {role for section in sections for role in candidates if seat in section.get(role, [])}
+    return ROLES[matches.pop()] if len(matches) == 1 else None
+
+
+def seat_label(seat, model=None):
+    if not SEAT_ID.fullmatch(seat):
+        return ROLES.get(seat, clean(seat))
+    if model and model != 'default':
+        return clean(model)
+    entry = seat_table().get('seats', {}).get(seat, {})
+    model = entry.get('model')
+    if model and model != 'default':
+        return clean(model)
+    label = clean(entry.get('label') or '').split(' · ', 1)[0]
+    return label or seat[:14]
+
+
+def seat_name(row, *, status=False):
     seat, actual = clean(row.get('seat', '?')), clean(row.get('actual', '?'))
-    return seat if seat == actual else f'{seat}→{actual}'
+    if SEAT_ID.fullmatch(actual) and (seat in ROLES or SEAT_ID.fullmatch(seat)):
+        role = ROLES.get(row.get('role')) or ROLES.get(seat)
+        if not role:
+            if row.get('ro') is False:
+                role = ROLES['write']
+            elif row.get('ro') is True:
+                role = unique_role(actual, ('review', 'draft'))
+        name = seat_label(actual, row.get('model'))
+        if seat != actual and seat not in ROLES:
+            name = f'{seat_label(seat)}→{name}'
+        return f'{role} {name}' if role else name
+    if seat == actual or status:
+        return seat_label(seat)
+    return f"{seat_label(seat)}→{seat_label(actual, row.get('model'))}"
 
 
 def panel_label(panel):
@@ -237,7 +288,7 @@ def line(session) -> str:
             groups.setdefault(key, []).append(row)
         parts = []
         for group in groups.values():
-            text = ' '.join(f"{seat_name(r)} {elapsed(r)}/{duration(r['timeout'])}" for r in group)
+            text = ' · '.join(f"{seat_name(r)} {elapsed(r)}/{duration(r['timeout'])}" for r in group)
             parts.append(f'会诊[{text}]' if group[0].get('panel') else text)
         segments = [f'● 派单中 {len(active)} 单：' + ' · '.join(parts) if active else '○ 派单空闲']
         running = tracks(session)
@@ -257,7 +308,7 @@ def line(session) -> str:
         if completed:
             age = int(now - completed[-1][0])
             ago = '刚刚' if age < 60 else f'{age // 60} 分钟前'
-            items = ' '.join(f"{seat_name(r)} {'✗' if failed(r) else '✓'}" for _, r in completed)
+            items = ' · '.join(f"{seat_name(r)} {'✗' if failed(r) else '✓'}" for _, r in completed)
             segments.append(f'刚完成 {items}（{ago}）')
         failures = sum(map(failed, today))
         segments.append(f'今日 {len(today)} 单' + (f' ✗{failures}' if failures else ''))
@@ -426,7 +477,7 @@ def render(session, recent):
     now = dt.datetime.now().astimezone()
     print(f"派单看板 {HOST} · {clean(session[:8]) if session else '全部'} · {now:%Y-%m-%d %H:%M:%S %z}")
     active, stale = inflights(session)
-    print(f'状态：派单中 {len(active)} 单（' + '、'.join(clean(r['seat']) for r in active) + '）' if active else '状态：空闲')
+    print(f'状态：派单中 {len(active)} 单（' + '、'.join(seat_name(r, status=True) for r in active) + '）' if active else '状态：空闲')
     print(f'\n在途 {len(active)} 单：座位→实际  已跑/超时  工作目录  会诊  模型')
     for row in sorted(active, key=lambda r: (r.get('panel') or '', r['started'], r['pid'])):
         print(f"  {seat_name(row)}  {elapsed(row)}/{duration(row['timeout'])}  "
@@ -446,14 +497,18 @@ def render(session, recent):
     seats = sorted({r['seat'] for r in today})
     counts = Counter((r['seat'], failed(r)) for r in today)
     for seat in seats:
-        print(f'  {clean(seat)} 成功 {counts[seat, False]} / 失败 {counts[seat, True]}')
+        role = unique_role(seat, ROLES)
+        name = seat_label(seat)
+        if role:
+            name = f'{role} {name}'
+        print(f'  {name} 成功 {counts[seat, False]} / 失败 {counts[seat, True]}')
     breakers = read_json(STATE / 'breaker.json', {})
-    opened = [f"{clean(s)}: {clean(b.get('reason', '?'))}" for s, b in breakers.items() if b.get('until', 0) > time.time()]
+    opened = [f"{seat_label(s)}: {clean(b.get('reason', '?'))}" for s, b in breakers.items() if b.get('until', 0) > time.time()]
     print('本机熔断：' + ('；'.join(opened) or '无'))
     daily = read_json(STATE / 'daily-count.json', {})
     used = daily.get('counts', {}) if daily.get('date') == now.date().isoformat() else {}
     reserved = Counter(r['seat'] for r in daily.get('reserved', {}).values() if time.time() - r['ts'] < 7200)
-    print('本机顶替额度使用：' + ('；'.join(f'{clean(s)} 已用 {used.get(s, 0)} / 预约 {reserved[s]}' for s in sorted(set(used) | set(reserved))) or '0'))
+    print('本机顶替额度使用：' + ('；'.join(f'{seat_label(s)} 已用 {used.get(s, 0)} / 预约 {reserved[s]}' for s in sorted(set(used) | set(reserved))) or '0'))
     print(f'\n最近流水（{"会话" if session else "本机"}，最近 {recent} 条）：时间  seat→actual  kind  rc  secs  错误末行')
     for row in (rows[-recent:][::-1] if recent else []):
         try:

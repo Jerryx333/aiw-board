@@ -55,8 +55,8 @@ printf '%s\n' '{"session_id":"x"}' | AIW_STATUSLINE_BASE= aiw-statusline
 
 | 文件 | 使用的字段 |
 | --- | --- |
-| `inflight/<pid>.json` | 同名 `.lock` 判活，无锁文件或锁探测出错时退回 `pid`；`host`、`session` 过滤；`seat`、`actual` 展示座位及实际执行方；`model`、`workdir`；`timeout`、`started` 计时；`panel` 会诊分组 |
-| `seat-ledger.jsonl` | `ts`、`host`、`session`、`seat`、`actual`、`kind`、`rc`、`secs`、`err_tail`、`substituted`，用于流水、成败、今日统计及顶替次数 |
+| `inflight/<pid>.json` | 同名 `.lock` 判活，无锁文件或锁探测出错时退回 `pid`；`host`、`session` 过滤；`seat`、`actual` 展示座位及实际执行方；`role`、`ro`、`model`、`workdir`；`timeout`、`started` 计时；`panel` 会诊分组 |
+| `seat-ledger.jsonl` | `ts`、`host`、`session`、`seat`、`actual`、`role`、`ro`、`model`、`kind`、`rc`、`secs`、`err_tail`、`substituted`，用于流水、成败、今日统计及顶替次数 |
 | `breaker.json` | 按座位保存的 `until`、`reason`，展示未到期熔断 |
 | `daily-count.json` | `date`、`counts`；`reserved` 中的 `seat`、`ts`，展示今日使用量及两小时内预约 |
 
@@ -69,6 +69,12 @@ printf '%s\n' '{"session_id":"x"}' | AIW_STATUSLINE_BASE= aiw-statusline
 - `会诊[...]`：同一会诊的在途任务，每家显示已跑/超时；顶替显示 `座位→实际`。
 - `刚完成 … ✓/✗`：10 分钟内最新 4 单的成功/失败，括号时间按最新一单计算。
 - `今日 N 单 ✗N`：今日尝试数与失败数，失败为零时省略失败数。
+
+状态栏和看板用角色和模型名显示编号座位。角色优先取记录的 `role`，其次取 `seat` 中的角色名。两者都无法确定时，`ro` 为 false 表示改代码（`write`），为 true 时则在座位表 `roles` 各段的评审（`review`）和调研（`draft`）名单中查找 `actual`。只匹配其中一种角色时才显示该角色。若此时缺少 `ro`，则不显示角色。顶替时显示「原模型→实际模型」。会诊成员和刚完成的多项之间用 ` · ` 分隔，例如 `刚完成 评审 model-a ✓ · 改代码 model-b ✓（3 分钟前）`。
+
+将 `AIW_CONFIG` 设为座位表 JSON 文件路径。仅实际执行方优先使用该行的 `model`。其余情况按编号查表中 `seats`，依次取 `model`、`label` 按 ` · ` 切开的第一段。模型名为空或为 `default` 时跳过。仍无名称时显示 `agent-` 加编号前八位十六进制。每个进程只在需要解析编号时读表，最多一次。未设置路径、文件不存在或 JSON 损坏时按空表处理。缺少 `roles` 时按空名单处理。
+
+今日汇总按原始 `seat` 分组计数，同模型的不同座位分别列出。只有座位编号在 `roles` 各段的 `write`、`review`、`draft` 名单中仅对应一种角色时，才在模型名前加上该角色的中文名。
 
 会话优先取 stdin JSON 的 `session_id`，再取 `CLAUDE_CODE_SESSION_ID`；`aiw-statusline` 和 `aiw-board statusline` 在没有会话编号时都回退本机全部。包装入口的缓存文件名仍按会话编号生成，只保留 `[A-Za-z0-9_-]`，没有会话编号或清理后为空时用 `default`。摘要只读账本尾部 200 行，今日计数及刚完成列表限于这些行；完整统计看看板。
 

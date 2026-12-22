@@ -56,6 +56,124 @@ def test_board_once():
         check(before == after, '展示端改了 state')
 
 
+def test_seat_names():
+    import time
+    with tempfile.TemporaryDirectory() as td:
+        state, env = board_fixture(Path(td))
+        first, second, unknown = ('agent-' + c * 32 for c in 'aBc')
+        config = Path(td) / 'config.json'
+        env['AIW_CONFIG'] = str(config)
+        config.write_text(json.dumps({'seats': {
+            first: dict(model='table-model', label='Unused', api_key='fake-secret'),
+            second: dict(model='', label='Qoder CLI · private'),
+        }}))
+        path = state / 'inflight' / f'{os.getpid()}.json'
+        base = json.loads(path.read_text())
+        path.write_text(json.dumps(dict(base, seat='write', actual=first, model='row-model')))
+        (path.parent / 'second.json').write_text(json.dumps(
+            dict(base, seat=second, actual=second, role='draft', model='default')))
+        led = dict(session=base['session'], ts=base['started'], rc=0, kind='ok')
+        rows = [dict(led, seat=first, actual=first, role='review', model='default'),
+                dict(led, seat=first, actual=second, role='write', model='override'),
+                dict(led, seat=unknown, actual=unknown),
+                dict(led, seat='draft', actual='draft')]
+        (state / 'seat-ledger.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+        (state / 'breaker.json').write_text(json.dumps({second: dict(until=time.time() + 600, reason='busy')}))
+        (state / 'daily-count.json').write_text(json.dumps(dict(
+            date=led['ts'][:10], counts={first: 2}, reserved={'x': dict(seat='review', ts=time.time())})))
+        cmd = [sys.executable, str(REPO / 'board.py')]
+        status = sh(cmd + ['statusline'], env=env, input='{}')
+        board = sh(cmd + ['--once', '--session', base['session']], env=env)
+        for r in (status, board):
+            output = r.stdout + r.stderr
+            check(r.returncode == 0 and not any(x in output for x in
+                  [first, second, unknown, 'fake-secret', 'private', 'Unused']), output)
+            check(all(x in r.stdout for x in ['改代码 row-model', '调研 Qoder CLI', '评审 table-model',
+                  '改代码 table-model→override', 'agent-cccccccc']), output)
+        check('会诊[改代码 row-model ' in status.stdout and ' · 调研 Qoder CLI ' in status.stdout, status.stdout)
+        check('刚完成 评审 table-model ✓ · 改代码 table-model→override ✓ · agent-cccccccc ✓ · 调研 ✓' in status.stdout, status.stdout)
+        check(all(x in board.stdout for x in ['状态：派单中 2 单（改代码 row-model、调研 Qoder CLI）',
+              'table-model 成功 2 / 失败 0', '调研 成功 1', '本机熔断：Qoder CLI: busy',
+              'table-model 已用 2 / 预约 0', '评审 已用 0 / 预约 1']), board.stdout)
+
+
+def test_seat_roles_without_row_role():
+    with tempfile.TemporaryDirectory() as td:
+        state, env = board_fixture(Path(td))
+        path = state / 'inflight' / f'{os.getpid()}.json'
+        base = json.loads(path.read_text())
+        writer, reviewer, both = ('agent-' + c * 32 for c in 'abc')
+        config = Path(td) / 'config.json'
+        env['AIW_CONFIG'] = str(config)
+        seats = {s: dict(model='shared') for s in (writer, reviewer, both)}
+        roles = {'default': dict(write=[writer], review=[both]),
+                 'claude': dict(review=[reviewer]), 'codex': dict(review=[reviewer], draft=[both])}
+        config.write_text(json.dumps(dict(seats=seats, roles=roles)))
+        led = dict(session=base['session'], ts=base['started'], kind='ok')
+        rows = [dict(led, seat=writer, actual=writer, rc=0),
+                dict(led, seat=reviewer, actual=reviewer, rc=1, kind='auth'),
+                dict(led, seat=both, actual=both, rc=0)]
+        (state / 'seat-ledger.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+
+        def verify(seat, actual, expected, **fields):
+            path.write_text(json.dumps(dict(base, seat=seat, actual=actual, model='live', **fields)))
+            r = sh([sys.executable, str(REPO / 'board.py'), '--once', '--session', base['session']], env=env)
+            check(r.returncode == 0 and f'状态：派单中 1 单（{expected}）' in r.stdout, r.stdout + r.stderr)
+            return r.stdout.splitlines()
+
+        lines = verify(writer, writer, '改代码 live', ro=False)
+        for line in ('  改代码 shared 成功 1 / 失败 0', '  评审 shared 成功 0 / 失败 1', '  shared 成功 1 / 失败 0'):
+            check(line in lines, lines)
+        verify(reviewer, reviewer, '评审 live', ro=True)
+        verify(writer, reviewer, '评审 shared→live', ro=True)
+        verify(both, both, 'live', ro=True)
+        del base['ro']
+        verify(reviewer, reviewer, 'live')
+        config.write_text(json.dumps(dict(seats=seats)))
+        lines = verify(reviewer, reviewer, 'live', ro=True)
+        check(lines.count('  shared 成功 1 / 失败 0') == 2 and '  shared 成功 0 / 失败 1' in lines, lines)
+
+
+def test_seat_config_fallback():
+    with tempfile.TemporaryDirectory() as td:
+        state, env = board_fixture(Path(td))
+        path = state / 'inflight' / f'{os.getpid()}.json'
+        base = json.loads(path.read_text())
+        seat = 'agent-' + '01234567' * 4
+        path.write_text(json.dumps(dict(base, seat='review', actual=seat, role='write', model='')))
+        cmd = [sys.executable, str(REPO / 'board.py'), 'statusline']
+        def verify(name):
+            r = sh(cmd, env=env, input='{}')
+            check(r.returncode == 0 and f'会诊[{name} ' in r.stdout and seat not in r.stdout, r.stdout + r.stderr)
+        verify('改代码 agent-01234567')
+        config = Path(td) / 'config.json'
+        env['AIW_CONFIG'] = str(config)
+        verify('改代码 agent-01234567')
+        config.write_text('{"broken":')
+        verify('改代码 agent-01234567')
+        config.write_text(json.dumps({'seats': {seat: dict(model='default', label='CLI · suffix')}}))
+        verify('改代码 CLI')
+        for original, actual, display in [('alpha', 'bravo-cli', 'alpha→bravo-cli'), ('codex', 'codex', 'codex')]:
+            path.write_text(json.dumps(dict(base, seat=original, actual=actual, role='review')))
+            verify(display)
+
+
+def test_seat_table_lazy_read():
+    import runpy
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as td:
+        config = Path(td) / 'config.json'
+        seat = 'agent-' + 'a' * 32
+        config.write_text(json.dumps({'seats': {seat: dict(model='first')}}))
+        with patch.dict(os.environ, AIW_CONFIG=str(config)):
+            label = runpy.run_path(str(REPO / 'board.py'))['seat_label']
+            check(label('review') == '评审' and label('alpha') == 'alpha', '角色或旧座位名错误')
+            config.write_text(json.dumps({'seats': {seat: dict(model='second')}}))
+            check(label(seat) == 'second', '遇到座位编号前已读配置')
+            config.write_text('{}')
+            check(label(seat) == 'second', '重复读取配置')
+
+
 def test_inflight_lock_liveness():
     import select
     with tempfile.TemporaryDirectory() as td:
